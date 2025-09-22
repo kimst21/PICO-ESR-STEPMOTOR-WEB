@@ -1,0 +1,570 @@
+import network
+import socket
+import time
+from machine import Pin
+
+# === 하드웨어 핀 설정 구간 ===
+# ULN2003 드라이버와 28BYJ-48 스테퍼 모터 연결 정의
+in1 = Pin(7, Pin.OUT)   # ULN2003의 IN1핀을 ESP32 GPIO7에 연결
+in2 = Pin(6, Pin.OUT)   # ULN2003의 IN2핀을 ESP32 GPIO6에 연결  
+in3 = Pin(8, Pin.OUT)   # ULN2003의 IN3핀을 ESP32 GPIO8에 연결
+in4 = Pin(0, Pin.OUT)   # ULN2003의 IN4핀을 ESP32 GPIO0에 연결
+
+# === 스테퍼 모터 시퀀스 정의 구간 ===
+# 28BYJ-48 모터를 위한 8-step 순차 제어 시퀀스 (정방향 회전)
+# 각 배열은 [IN1, IN2, IN3, IN4] 핀의 HIGH/LOW 상태를 의미
+forward_seq = [
+    [1, 0, 0, 0],    # 1단계: IN1만 활성화
+    [1, 1, 0, 0],    # 2단계: IN1, IN2 동시 활성화 (하프스텝)
+    [0, 1, 0, 0],    # 3단계: IN2만 활성화
+    [0, 1, 1, 0],    # 4단계: IN2, IN3 동시 활성화 (하프스텝)
+    [0, 0, 1, 0],    # 5단계: IN3만 활성화
+    [0, 0, 1, 1],    # 6단계: IN3, IN4 동시 활성화 (하프스텝)
+    [0, 0, 0, 1],    # 7단계: IN4만 활성화
+    [1, 0, 0, 1]     # 8단계: IN4, IN1 동시 활성화 (하프스텝)
+]
+
+# 후진을 위한 완전한 역순 시퀀스 생성
+# 파이썬 슬라이싱 [::-1]을 사용하여 배열 순서를 완전히 뒤집음
+backward_seq = forward_seq[::-1]
+
+# === 네트워크 설정 구간 ===
+SSID = "your_SSID"        # 연결할 Wi-Fi 네트워크 이름
+PASSWORD = "your_PASSWORD" # Wi-Fi 네트워크 비밀번호
+WIFI_TIMEOUT = 30         # Wi-Fi 연결 시도 최대 대기 시간 (초)
+
+# === 28BYJ-48 모터 스펙 상수 정의 ===
+STEPS_PER_REVOLUTION = 4096  # 28BYJ-48의 기어비(64:1) 적용된 한 바퀴 스텝 수
+STEPS_PER_DEGREE = STEPS_PER_REVOLUTION / 360  # 1도 회전에 필요한 스텝 수 (약 11.378)
+
+# === 전역 상태 변수 구간 ===
+motor_status = "정지"    # 모터 현재 상태 추적 ("정지", "전진 중", "후진 중", "대기 중", "오류")
+total_steps = 0         # 프로그램 시작부터 누적된 총 스텝 수 (음수 가능)
+
+# === 모터 제어 함수 구간 ===
+def set_step(a, b, c, d):
+    """
+    스테퍼 모터의 4개 핀에 동시에 신호를 보내는 함수
+    매개변수: a, b, c, d는 각각 IN1, IN2, IN3, IN4의 HIGH(1)/LOW(0) 상태
+    """
+    in1.value(a)  # GPIO7 (IN1) 핀의 출력 상태 설정
+    in2.value(b)  # GPIO6 (IN2) 핀의 출력 상태 설정
+    in3.value(c)  # GPIO8 (IN3) 핀의 출력 상태 설정
+    in4.value(d)  # GPIO0 (IN4) 핀의 출력 상태 설정
+
+def init_motor():
+    """
+    시스템 시작 시 모터를 안전한 상태로 초기화하는 함수
+    모든 핀을 LOW로 설정하여 전류 차단 및 발열 방지
+    """
+    set_step(0, 0, 0, 0)  # 모든 코일에 전류 차단
+    print("28BYJ-48 모터 초기화 완료")
+
+def rotate_steps(steps, delay_ms, direction='forward'):
+    """
+    지정된 스텝 수만큼 모터를 회전시키는 핵심 함수
+    매개변수:
+    - steps: 회전할 스텝 수
+    - delay_ms: 각 스텝 사이의 지연 시간 (밀리초)
+    - direction: 회전 방향 ('forward' 또는 'backward')
+    """
+    global motor_status, total_steps  # 전역 변수 수정을 위한 선언
+    
+    try:
+        # 현재 동작 상태를 전역 변수에 업데이트
+        motor_status = "전진 중" if direction == 'forward' else "후진 중"
+        
+        # 회전 방향에 따라 적절한 시퀀스 선택
+        # 전진: 정방향 시퀀스, 후진: 역방향 시퀀스 사용
+        sequence = forward_seq if direction == 'forward' else backward_seq
+        
+        # 지정된 스텝 수만큼 반복 실행
+        for i in range(steps):
+            # 선택된 시퀀스의 8단계를 순차적으로 실행
+            for step in sequence:
+                set_step(*step)           # 현재 단계의 핀 상태 적용
+                time.sleep_ms(delay_ms)   # 다음 단계까지 대기 (모터 안정성)
+            
+            # 진행 상황 모니터링: 100스텝마다 진행률 출력
+            if i % 100 == 0 and i > 0:
+                progress_percent = i / steps * 100
+                print(f"{direction} 진행 중: {i}/{steps} 스텝 ({progress_percent:.1f}%)")
+                
+        # 회전 완료 후 총 스텝 카운터 업데이트
+        # 전진은 양수, 후진은 음수로 누적
+        total_steps += steps if direction == 'forward' else -steps
+        motor_status = "대기 중"  # 동작 완료 상태로 변경
+        
+        # 완료 메시지 출력 (스텝 수와 각도 정보 포함)
+        angle = steps / STEPS_PER_DEGREE
+        print(f"{direction} {steps}스텝({angle:.1f}도) 완료, 총 스텝: {total_steps}")
+        
+    except Exception as e:
+        # 모터 제어 중 오류 발생 시 안전 처리
+        print(f"모터 제어 오류: {e}")
+        motor_status = "오류"
+    finally:
+        # 정상/오류 상관없이 반드시 모터 정지 처리
+        # 전류 차단으로 모터 발열 및 전력 소모 방지
+        set_step(0, 0, 0, 0)
+
+def stop_motor():
+    """
+    모터를 즉시 정지시키는 함수
+    진행 중인 동작을 중단하고 모든 코일 전류 차단
+    """
+    global motor_status
+    set_step(0, 0, 0, 0)  # 모든 핀을 LOW로 설정하여 전류 차단
+    motor_status = "정지"
+    print("모터 즉시 정지")
+
+def degrees_to_steps(degrees):
+    """
+    각도를 스텝 수로 변환하는 유틸리티 함수
+    28BYJ-48의 스펙에 맞춰 정확한 스텝 수 계산
+    매개변수: degrees - 회전하고자 하는 각도
+    반환값: 해당 각도에 필요한 스텝 수 (정수)
+    """
+    return int(degrees * STEPS_PER_DEGREE)
+
+def get_current_angle():
+    """
+    현재 모터의 절대 각도 위치를 계산하는 함수
+    총 누적 스텝을 360도 범위 내 각도로 변환
+    반환값: 0~360도 범위의 현재 각도
+    """
+    return (total_steps % STEPS_PER_REVOLUTION) * 360 / STEPS_PER_REVOLUTION
+
+# === Wi-Fi 연결 함수 구간 ===
+def connect_wifi():
+    """
+    ESP32를 Wi-Fi 네트워크에 연결하는 함수
+    연결 실패 시 타임아웃 처리 및 예외 발생
+    """
+    # Wi-Fi 스테이션 모드로 네트워크 객체 생성
+    wlan = network.WLAN(network.STA_IF)
+    wlan.active(True)  # Wi-Fi 인터페이스 활성화
+    
+    # 이미 연결되어 있는지 확인 (재연결 방지)
+    if not wlan.isconnected():
+        print(f"Wi-Fi 연결 중... SSID: {SSID}")
+        wlan.connect(SSID, PASSWORD)  # 지정된 네트워크에 연결 시도
+        
+        start_time = time.time()  # 연결 시작 시간 기록
+        
+        # 연결 완료 또는 타임아웃까지 대기
+        while not wlan.isconnected():
+            # 설정된 타임아웃 시간 초과 시 예외 발생
+            if time.time() - start_time > WIFI_TIMEOUT:
+                raise Exception("Wi-Fi 연결 타임아웃")
+            print(".", end="")  # 연결 진행 상황 표시
+            time.sleep(1)
+    
+    # 연결 성공 시 네트워크 정보 출력
+    print(f"\nWi-Fi 연결 완료!")
+    print(f"IP 주소: {wlan.ifconfig()[0]}")  # 할당받은 IP 주소 표시
+    return wlan
+
+# === 웹 서버 구동 함수 구간 ===
+def start_server():
+    """
+    HTTP 웹 서버를 시작하고 클라이언트 요청을 처리하는 메인 서버 함수
+    포트 80에서 대기하며 무한 루프로 클라이언트 요청 처리
+    """
+    s = None  # 소켓 객체 초기화
+    try:
+        # 서버 소켓 설정 (모든 IP에서 포트 80으로 접속 허용)
+        addr = socket.getaddrinfo('0.0.0.0', 80)[0][-1]
+        s = socket.socket()  # TCP 소켓 생성
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # 소켓 재사용 허용
+        s.bind(addr)     # 지정된 주소와 포트에 바인딩
+        s.listen(1)      # 최대 1개 클라이언트 대기열 설정
+        print(f'웹 서버 시작: http://{addr[0]}:{addr[1]}')
+        
+        # 무한 루프로 클라이언트 요청 처리
+        while True:
+            cl = None  # 클라이언트 소켓 초기화
+            try:
+                # 클라이언트 연결 대기 및 수락
+                cl, client_addr = s.accept()
+                cl.settimeout(5.0)  # 클라이언트 응답 타임아웃 5초 설정
+                print(f"클라이언트 연결: {client_addr}")
+                
+                # 클라이언트로부터 HTTP 요청 수신 (최대 1024바이트)
+                request = cl.recv(1024).decode('utf-8')
+                
+                # 요청 분석 및 적절한 응답 생성
+                response = handle_request(request)
+                
+                # 생성된 응답을 클라이언트에게 전송
+                cl.send(response.encode('utf-8'))
+                
+            except OSError as e:
+                # 네트워크 관련 오류 처리 (연결 끊김, 타임아웃 등)
+                print(f"클라이언트 처리 오류: {e}")
+            except Exception as e:
+                # 기타 예상치 못한 오류 처리
+                print(f"예상치 못한 오류: {e}")
+            finally:
+                # 클라이언트 연결 종료 (리소스 정리)
+                if cl:
+                    try:
+                        cl.close()
+                    except:
+                        pass  # 이미 종료된 연결에 대한 오류 무시
+                    
+    except Exception as e:
+        # 서버 시작 실패 시 오류 처리
+        print(f"서버 시작 실패: {e}")
+        raise
+    finally:
+        # 서버 소켓 정리 (프로그램 종료 시)
+        if s:
+            try:
+                s.close()
+            except:
+                pass
+
+# === HTTP 요청 처리 함수 구간 ===
+def handle_request(request):
+    """
+    클라이언트로부터 받은 HTTP 요청을 분석하고 적절한 응답을 생성하는 함수
+    URL 경로에 따라 모터 제어 명령 실행 또는 HTML 페이지 반환
+    """
+    global motor_status, total_steps
+    
+    try:
+        # 요청 내용 로깅 (디버깅 목적)
+        if request:
+            req_lines = request.split()
+            if len(req_lines) > 1:
+                print(f"요청: {req_lines[0]} {req_lines[1]}")
+        
+        # === 기본 각도 제어 요청 처리 ===
+        # 28BYJ-48 최적 속도인 3ms 지연 시간 사용
+        
+        if 'GET /forward' in request:
+            # 45도 전진 명령 실행
+            rotate_steps(degrees_to_steps(45), 3, 'forward')
+            return http_response("45도 전진 완료", "text/plain")
+            
+        elif 'GET /backward' in request:
+            # 45도 후진 명령 실행
+            rotate_steps(degrees_to_steps(45), 3, 'backward')
+            return http_response("45도 후진 완료", "text/plain")
+            
+        elif 'GET /forward90' in request:
+            # 90도 전진 명령 실행
+            rotate_steps(degrees_to_steps(90), 3, 'forward')
+            return http_response("90도 전진 완료", "text/plain")
+            
+        elif 'GET /backward90' in request:
+            # 90도 후진 명령 실행
+            rotate_steps(degrees_to_steps(90), 3, 'backward')
+            return http_response("90도 후진 완료", "text/plain")
+            
+        elif 'GET /forward180' in request:
+            # 180도 전진 명령 실행
+            rotate_steps(degrees_to_steps(180), 3, 'forward')
+            return http_response("180도 전진 완료", "text/plain")
+            
+        elif 'GET /backward180' in request:
+            # 180도 후진 명령 실행
+            rotate_steps(degrees_to_steps(180), 3, 'backward')
+            return http_response("180도 후진 완료", "text/plain")
+            
+        elif 'GET /full_rotation' in request:
+            # 360도 완전 회전 명령 실행
+            rotate_steps(STEPS_PER_REVOLUTION, 3, 'forward')
+            return http_response("360도 완전 회전 완료", "text/plain")
+            
+        elif 'GET /stop' in request:
+            # 모터 즉시 정지 명령 실행
+            stop_motor()
+            return http_response("정지 완료", "text/plain")
+            
+        elif 'GET /reset' in request:
+            # 스텝 카운터 초기화 (원점 복귀 개념)
+            total_steps = 0
+            return http_response("스텝 카운터 초기화 완료", "text/plain")
+            
+        elif 'GET /status' in request:
+            # 현재 모터 상태 정보 반환
+            angle = get_current_angle()  # 현재 각도 계산
+            revolutions = total_steps / STEPS_PER_REVOLUTION  # 총 회전수 계산
+            return http_response(
+                f"상태: {motor_status}, 총 스텝: {total_steps}, "
+                f"현재 각도: {angle:.1f}도, 총 회전수: {revolutions:.2f}바퀴", 
+                "text/plain"
+            )
+            
+        elif ('GET /' in request and 'GET /forward' not in request and 
+              'GET /backward' not in request and 'GET /stop' not in request):
+            # 홈페이지 요청 처리 (다른 명령과 구별하기 위한 복합 조건)
+            return http_response(html(), "text/html")
+            
+        else:
+            # 정의되지 않은 경로 요청 시 404 오류 반환
+            return http_response("404 Not Found", "text/plain", 404)
+            
+    except Exception as e:
+        # 요청 처리 중 오류 발생 시 500 서버 오류 반환
+        print(f"요청 처리 오류: {e}")
+        return http_response("서버 오류", "text/plain", 500)
+
+# === HTTP 응답 생성 함수 구간 ===
+def http_response(content, content_type="text/html", status_code=200):
+    """
+    표준 HTTP 응답 형식으로 메시지를 생성하는 함수
+    매개변수:
+    - content: 응답 본문 내용
+    - content_type: MIME 타입 (기본값: text/html)
+    - status_code: HTTP 상태 코드 (기본값: 200)
+    """
+    # HTTP 상태 코드에 대응하는 텍스트 정의
+    status_text = {
+        200: "OK",
+        404: "Not Found", 
+        500: "Internal Server Error"
+    }.get(status_code, "OK")
+    
+    # HTTP 응답 헤더 구성
+    response = f"HTTP/1.1 {status_code} {status_text}\r\n"
+    response += f"Content-Type: {content_type}; charset=utf-8\r\n"
+    response += f"Content-Length: {len(content.encode('utf-8'))}\r\n"  # 정확한 바이트 길이
+    response += "Connection: close\r\n\r\n"  # 응답 후 연결 종료
+    response += content  # 실제 응답 내용 추가
+    
+    return response
+
+# === HTML 사용자 인터페이스 구간 ===
+def html():
+    """
+    웹 브라우저에서 표시될 모터 제어 인터페이스 HTML 생성 함수
+    CSS 스타일링과 JavaScript 기능이 포함된 완전한 웹페이지 반환
+    """
+    return """<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>28BYJ-48 스테퍼 모터 제어</title>
+    <style>
+        /* 전체 페이지 스타일 설정 */
+        body { 
+            font-family: Arial, sans-serif; 
+            text-align: center; 
+            margin: 20px;
+            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);  /* 그라데이션 배경 */
+            min-height: 100vh;  /* 최소 높이를 화면 전체로 설정 */
+        }
+        
+        /* 메인 컨테이너 스타일 */
+        .container {
+            max-width: 600px;
+            margin: 0 auto;  /* 중앙 정렬 */
+            padding: 25px;
+            background: rgba(255,255,255,0.95);  /* 반투명 흰색 배경 */
+            border-radius: 15px;
+            box-shadow: 0 8px 32px rgba(0,0,0,0.1);  /* 그림자 효과 */
+            backdrop-filter: blur(10px);  /* 배경 흐림 효과 */
+        }
+        
+        /* 제목 스타일 */
+        h1 {
+            color: #333;
+            margin-bottom: 20px;
+            text-shadow: 0 2px 4px rgba(0,0,0,0.1);  /* 텍스트 그림자 */
+        }
+        
+        /* 버튼 기본 스타일 */
+        .btn {
+            display: inline-block;
+            padding: 12px 20px;
+            margin: 6px;
+            font-size: 15px;
+            font-weight: bold;
+            cursor: pointer;
+            text-align: center;
+            text-decoration: none;
+            outline: none;
+            color: #fff;
+            background: linear-gradient(45deg, #4CAF50, #45a049);  /* 그라데이션 배경 */
+            border: none;
+            border-radius: 8px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.2);
+            transition: all 0.3s ease;  /* 부드러운 전환 효과 */
+            min-width: 140px;
+        }
+        
+        /* 버튼 호버 효과 */
+        .btn:hover {
+            transform: translateY(-3px);  /* 버튼이 위로 떠오르는 효과 */
+            box-shadow: 0 6px 20px rgba(0,0,0,0.3);
+        }
+        
+        /* 버튼 클릭 효과 */
+        .btn:active {
+            transform: translateY(-1px);
+        }
+        
+        /* 후진 버튼 스타일 */
+        .backward {
+            background: linear-gradient(45deg, #ff9800, #e68900);
+        }
+        
+        /* 정지 버튼 스타일 */
+        .stop {
+            background: linear-gradient(45deg, #f44336, #da190b);
+        }
+        
+        /* 특수 기능 버튼 스타일 */
+        .special {
+            background: linear-gradient(45deg, #9c27b0, #673ab7);
+        }
+        
+        /* 리셋 버튼 스타일 */
+        .reset {
+            background: linear-gradient(45deg, #607d8b, #455a64);
+        }
+        
+        /* 상태 표시 영역 스타일 */
+        .status {
+            margin: 20px 0;
+            padding: 15px;
+            background: rgba(227, 242, 253, 0.9);
+            border-radius: 10px;
+            color: #1565c0;
+            border-left: 4px solid #2196f3;  /* 왼쪽 강조 선 */
+        }
+        
+        /* 제어 그룹 스타일 */
+        .control-group {
+            margin: 20px 0;
+            padding: 15px;
+            background: rgba(248, 249, 250, 0.8);
+            border-radius: 10px;
+        }
+        
+        /* 제어 그룹 제목 스타일 */
+        .control-group h3 {
+            margin-top: 0;
+            color: #495057;
+        }
+        
+        /* 모터 정보 표시 영역 스타일 */
+        .motor-info {
+            background: rgba(255, 243, 224, 0.9);
+            padding: 15px;
+            border-radius: 10px;
+            margin-bottom: 20px;
+            border-left: 4px solid #ff9800;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <!-- 페이지 제목 -->
+        <h1>28BYJ-48 스테퍼 모터 제어</h1>
+        
+        <!-- 모터 사양 정보 표시 -->
+        <div class="motor-info">
+            <strong>모터 사양:</strong> 28BYJ-48 + ULN2003<br>
+            <strong>기어비:</strong> 64:1 | <strong>한바퀴:</strong> 4096스텝
+        </div>
+        
+        <!-- 실시간 상태 표시 영역 -->
+        <div class="status" id="statusArea">
+            <strong>시스템 상태:</strong> 로딩 중...
+        </div>
+        
+        <!-- 정밀 각도 제어 버튼 그룹 -->
+        <div class="control-group">
+            <h3>정밀 각도 제어</h3>
+            <a href='/forward'><button class='btn'>45도 전진</button></a>
+            <a href='/backward'><button class='btn backward'>45도 후진</button></a><br>
+            <a href='/forward90'><button class='btn'>90도 전진</button></a>
+            <a href='/backward90'><button class='btn backward'>90도 후진</button></a><br>
+            <a href='/forward180'><button class='btn'>180도 전진</button></a>
+            <a href='/backward180'><button class='btn backward'>180도 후진</button></a>
+        </div>
+        
+        <!-- 특수 동작 버튼 그룹 -->
+        <div class="control-group">
+            <h3>특수 동작</h3>
+            <a href='/full_rotation'><button class='btn special'>완전 회전 (360도)</button></a><br>
+            <a href='/stop'><button class='btn stop'>즉시 정지</button></a>
+        </div>
+        
+        <!-- 시스템 관리 버튼 그룹 -->
+        <div class="control-group">
+            <h3>시스템 관리</h3>
+            <a href='/status'><button class='btn'>상태 확인</button></a>
+            <a href='/reset'><button class='btn reset'>카운터 초기화</button></a>
+        </div>
+    </div>
+
+    <script>
+        // === JavaScript 함수 구간 ===
+        
+        /**
+         * 서버로부터 현재 모터 상태를 가져와서 화면에 표시하는 함수
+         * AJAX 통신을 통해 /status 엔드포인트에서 데이터 수신
+         */
+        function updateStatus() {
+            fetch('/status')  // 서버에 상태 정보 요청
+                .then(response => response.text())  // 응답을 텍스트로 변환
+                .then(data => {
+                    // 받은 데이터를 상태 표시 영역에 업데이트
+                    document.getElementById('statusArea').innerHTML = 
+                        '<strong>시스템 상태:</strong><br>' + data;
+                })
+                .catch(error => {
+                    // 통신 오류 시 오류 메시지 표시
+                    document.getElementById('statusArea').innerHTML = 
+                        '<strong>연결 오류:</strong> ' + error.message;
+                });
+        }
+        
+        // 페이지 로드 완료 시 최초 상태 업데이트 실행
+        window.onload = updateStatus;
+        
+        // 8초마다 자동으로 상태 정보 갱신 (setInterval 함수 사용)
+        setInterval(updateStatus, 8000);
+        
+        // 브라우저 콘솔에 시스템 준비 완료 메시지 출력
+        console.log('28BYJ-48 스테퍼 모터 제어 시스템 준비 완료');
+    </script>
+</body>
+</html>"""
+
+# === 메인 실행 함수 구간 ===
+def main():
+    """
+    프로그램의 메인 실행 함수
+    시스템 초기화 -> Wi-Fi 연결 -> 웹 서버 시작 순서로 진행
+    """
+    try:
+        print("=== 28BYJ-48 스테퍼 모터 제어 시스템 시작 ===")
+        print(f"모터 사양: 28BYJ-48 (기어비 64:1, {STEPS_PER_REVOLUTION}스텝/회전)")
+        
+        init_motor()      # 모터 하드웨어 초기화
+        connect_wifi()    # Wi-Fi 네트워크 연결
+        start_server()    # HTTP 웹 서버 시작 (무한 루프)
+        
+    except KeyboardInterrupt:
+        # Ctrl+C 입력 시 정상 종료 처리
+        print("\n사용자에 의한 프로그램 종료")
+    except Exception as e:
+        # 기타 예외 발생 시 오류 메시지 출력
+        print(f"시스템 오류: {e}")
+    finally:
+        # 정상/오류 종료 상관없이 반드시 모터 정지 처리
+        stop_motor()
+        print("시스템 종료 완료")
+
+# === 프로그램 진입점 ===
+# 스크립트가 직접 실행될 때만 main() 함수 호출
+# 다른 모듈에서 import 할 때는 실행되지 않음
+if __name__ == "__main__":
+    main()
