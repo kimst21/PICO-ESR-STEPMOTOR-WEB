@@ -29,17 +29,17 @@ forward_seq = [
 backward_seq = forward_seq[::-1]
 
 # === 네트워크 설정 구간 ===
-SSID = "your_SSID"        # 연결할 Wi-Fi 네트워크 이름
-PASSWORD = "your_PASSWORD" # Wi-Fi 네트워크 비밀번호
+SSID = "WeVO_2.4G"
+PASSWORD = "WEVO8358"
 WIFI_TIMEOUT = 30         # Wi-Fi 연결 시도 최대 대기 시간 (초)
 
 # === 28BYJ-48 모터 스펙 상수 정의 ===
-STEPS_PER_REVOLUTION = 4096  # 28BYJ-48의 기어비(64:1) 적용된 한 바퀴 스텝 수
+# 실제 측정값 기준으로 조정 (기어비 63.68395:1)
+STEPS_PER_REVOLUTION = 4096  # 28BYJ-48의 실제 한 바퀴 스텝 수
 STEPS_PER_DEGREE = STEPS_PER_REVOLUTION / 360  # 1도 회전에 필요한 스텝 수 (약 11.378)
 
 # === 전역 상태 변수 구간 ===
 motor_status = "정지"    # 모터 현재 상태 추적 ("정지", "전진 중", "후진 중", "대기 중", "오류")
-total_steps = 0         # 프로그램 시작부터 누적된 총 스텝 수 (음수 가능)
 
 # === 모터 제어 함수 구간 ===
 def set_step(a, b, c, d):
@@ -68,7 +68,7 @@ def rotate_steps(steps, delay_ms, direction='forward'):
     - delay_ms: 각 스텝 사이의 지연 시간 (밀리초)
     - direction: 회전 방향 ('forward' 또는 'backward')
     """
-    global motor_status, total_steps  # 전역 변수 수정을 위한 선언
+    global motor_status  # 전역 변수 수정을 위한 선언
     
     try:
         # 현재 동작 상태를 전역 변수에 업데이트
@@ -84,20 +84,8 @@ def rotate_steps(steps, delay_ms, direction='forward'):
             for step in sequence:
                 set_step(*step)           # 현재 단계의 핀 상태 적용
                 time.sleep_ms(delay_ms)   # 다음 단계까지 대기 (모터 안정성)
-            
-            # 진행 상황 모니터링: 100스텝마다 진행률 출력
-            if i % 100 == 0 and i > 0:
-                progress_percent = i / steps * 100
-                print(f"{direction} 진행 중: {i}/{steps} 스텝 ({progress_percent:.1f}%)")
                 
-        # 회전 완료 후 총 스텝 카운터 업데이트
-        # 전진은 양수, 후진은 음수로 누적
-        total_steps += steps if direction == 'forward' else -steps
         motor_status = "대기 중"  # 동작 완료 상태로 변경
-        
-        # 완료 메시지 출력 (스텝 수와 각도 정보 포함)
-        angle = steps / STEPS_PER_DEGREE
-        print(f"{direction} {steps}스텝({angle:.1f}도) 완료, 총 스텝: {total_steps}")
         
     except Exception as e:
         # 모터 제어 중 오류 발생 시 안전 처리
@@ -108,32 +96,16 @@ def rotate_steps(steps, delay_ms, direction='forward'):
         # 전류 차단으로 모터 발열 및 전력 소모 방지
         set_step(0, 0, 0, 0)
 
-def stop_motor():
-    """
-    모터를 즉시 정지시키는 함수
-    진행 중인 동작을 중단하고 모든 코일 전류 차단
-    """
-    global motor_status
-    set_step(0, 0, 0, 0)  # 모든 핀을 LOW로 설정하여 전류 차단
-    motor_status = "정지"
-    print("모터 즉시 정지")
-
 def degrees_to_steps(degrees):
     """
-    각도를 스텝 수로 변환하는 유틸리티 함수
-    28BYJ-48의 스펙에 맞춰 정확한 스텝 수 계산
+    각도를 8단계 시퀀스 반복 횟수로 변환하는 유틸리티 함수
+    28BYJ-48의 스펙에 맞춰 정확한 시퀀스 반복 횟수 계산
     매개변수: degrees - 회전하고자 하는 각도
-    반환값: 해당 각도에 필요한 스텝 수 (정수)
+    반환값: 8단계 시퀀스 반복 횟수 (정수)
     """
-    return int(degrees * STEPS_PER_DEGREE)
-
-def get_current_angle():
-    """
-    현재 모터의 절대 각도 위치를 계산하는 함수
-    총 누적 스텝을 360도 범위 내 각도로 변환
-    반환값: 0~360도 범위의 현재 각도
-    """
-    return (total_steps % STEPS_PER_REVOLUTION) * 360 / STEPS_PER_REVOLUTION
+    physical_steps = int(degrees * STEPS_PER_DEGREE)
+    sequence_repeats = physical_steps // 8  # 8단계 시퀀스 반복 횟수로 변환
+    return sequence_repeats
 
 # === Wi-Fi 연결 함수 구간 ===
 def connect_wifi():
@@ -188,7 +160,6 @@ def start_server():
                 # 클라이언트 연결 대기 및 수락
                 cl, client_addr = s.accept()
                 cl.settimeout(5.0)  # 클라이언트 응답 타임아웃 5초 설정
-                print(f"클라이언트 연결: {client_addr}")
                 
                 # 클라이언트로부터 HTTP 요청 수신 (최대 1024바이트)
                 request = cl.recv(1024).decode('utf-8')
@@ -197,18 +168,20 @@ def start_server():
                 response = handle_request(request)
                 
                 # 생성된 응답을 클라이언트에게 전송
-                cl.send(response.encode('utf-8'))
+                response_bytes = response.encode('utf-8')
+                cl.send(response_bytes)
                 
             except OSError as e:
                 # 네트워크 관련 오류 처리 (연결 끊김, 타임아웃 등)
-                print(f"클라이언트 처리 오류: {e}")
+                pass
             except Exception as e:
                 # 기타 예상치 못한 오류 처리
-                print(f"예상치 못한 오류: {e}")
+                pass
             finally:
                 # 클라이언트 연결 종료 (리소스 정리)
                 if cl:
                     try:
+                        time.sleep(0.1)  # 전송 완료 대기
                         cl.close()
                     except:
                         pass  # 이미 종료된 연결에 대한 오류 무시
@@ -242,16 +215,17 @@ def handle_request(request):
         
         # === 기본 각도 제어 요청 처리 ===
         # 28BYJ-48 최적 속도인 3ms 지연 시간 사용
+        # 긴 URL부터 먼저 체크 (패턴 매칭 우선순위 해결)
         
-        if 'GET /forward' in request:
-            # 45도 전진 명령 실행
-            rotate_steps(degrees_to_steps(45), 3, 'forward')
-            return http_response("45도 전진 완료", "text/plain")
+        if 'GET /forward180' in request:
+            # 180도 전진 명령 실행
+            rotate_steps(degrees_to_steps(180), 3, 'forward')
+            return http_response("180도 전진 완료", "text/plain")
             
-        elif 'GET /backward' in request:
-            # 45도 후진 명령 실행
-            rotate_steps(degrees_to_steps(45), 3, 'backward')
-            return http_response("45도 후진 완료", "text/plain")
+        elif 'GET /backward180' in request:
+            # 180도 후진 명령 실행
+            rotate_steps(degrees_to_steps(180), 3, 'backward')
+            return http_response("180도 후진 완료", "text/plain")
             
         elif 'GET /forward90' in request:
             # 90도 전진 명령 실행
@@ -263,45 +237,20 @@ def handle_request(request):
             rotate_steps(degrees_to_steps(90), 3, 'backward')
             return http_response("90도 후진 완료", "text/plain")
             
-        elif 'GET /forward180' in request:
-            # 180도 전진 명령 실행
-            rotate_steps(degrees_to_steps(180), 3, 'forward')
-            return http_response("180도 전진 완료", "text/plain")
+        elif 'GET /forward' in request:
+            # 45도 전진 명령 실행
+            rotate_steps(degrees_to_steps(45), 3, 'forward')
+            return http_response("45도 전진 완료", "text/plain")
             
-        elif 'GET /backward180' in request:
-            # 180도 후진 명령 실행
-            rotate_steps(degrees_to_steps(180), 3, 'backward')
-            return http_response("180도 후진 완료", "text/plain")
-            
-        elif 'GET /full_rotation' in request:
-            # 360도 완전 회전 명령 실행
-            rotate_steps(STEPS_PER_REVOLUTION, 3, 'forward')
-            return http_response("360도 완전 회전 완료", "text/plain")
-            
-        elif 'GET /stop' in request:
-            # 모터 즉시 정지 명령 실행
-            stop_motor()
-            return http_response("정지 완료", "text/plain")
-            
-        elif 'GET /reset' in request:
-            # 스텝 카운터 초기화 (원점 복귀 개념)
-            total_steps = 0
-            return http_response("스텝 카운터 초기화 완료", "text/plain")
-            
-        elif 'GET /status' in request:
-            # 현재 모터 상태 정보 반환
-            angle = get_current_angle()  # 현재 각도 계산
-            revolutions = total_steps / STEPS_PER_REVOLUTION  # 총 회전수 계산
-            return http_response(
-                f"상태: {motor_status}, 총 스텝: {total_steps}, "
-                f"현재 각도: {angle:.1f}도, 총 회전수: {revolutions:.2f}바퀴", 
-                "text/plain"
-            )
+        elif 'GET /backward' in request:
+            # 45도 후진 명령 실행
+            rotate_steps(degrees_to_steps(45), 3, 'backward')
+            return http_response("45도 후진 완료", "text/plain")
             
         elif ('GET /' in request and 'GET /forward' not in request and 
-              'GET /backward' not in request and 'GET /stop' not in request):
+              'GET /backward' not in request):
             # 홈페이지 요청 처리 (다른 명령과 구별하기 위한 복합 조건)
-            return http_response(html(), "text/html")
+            return http_response(simple_html(), "text/html")  # 간단한 HTML 사용
             
         else:
             # 정의되지 않은 경로 요청 시 404 오류 반환
@@ -312,14 +261,10 @@ def handle_request(request):
         print(f"요청 처리 오류: {e}")
         return http_response("서버 오류", "text/plain", 500)
 
-# === HTTP 응답 생성 함수 구간 ===
+# === HTTP 응답 생성 함수 구간 (수정됨) ===
 def http_response(content, content_type="text/html", status_code=200):
     """
-    표준 HTTP 응답 형식으로 메시지를 생성하는 함수
-    매개변수:
-    - content: 응답 본문 내용
-    - content_type: MIME 타입 (기본값: text/html)
-    - status_code: HTTP 상태 코드 (기본값: 200)
+    표준 HTTP 응답 형식으로 메시지를 생성하는 함수 (MicroPython 호환 버전)
     """
     # HTTP 상태 코드에 대응하는 텍스트 정의
     status_text = {
@@ -328,212 +273,116 @@ def http_response(content, content_type="text/html", status_code=200):
         500: "Internal Server Error"
     }.get(status_code, "OK")
     
-    # HTTP 응답 헤더 구성
-    response = f"HTTP/1.1 {status_code} {status_text}\r\n"
-    response += f"Content-Type: {content_type}; charset=utf-8\r\n"
-    response += f"Content-Length: {len(content.encode('utf-8'))}\r\n"  # 정확한 바이트 길이
-    response += "Connection: close\r\n\r\n"  # 응답 후 연결 종료
-    response += content  # 실제 응답 내용 추가
+    # HTML일 경우 UTF-8 바이트 길이 계산
+    content_bytes = content.encode('utf-8') if isinstance(content, str) else content
+    content_length = len(content_bytes)
+    
+    # 완전한 HTTP 응답을 한 번에 구성
+    response = f"""HTTP/1.1 {status_code} {status_text}\r
+Content-Type: {content_type}; charset=utf-8\r
+Content-Length: {content_length}\r
+Connection: close\r
+\r
+""" + content
     
     return response
 
-# === HTML 사용자 인터페이스 구간 ===
-def html():
+# === 간단한 테스트 HTML (페이지 이동 없음) ===
+def simple_html():
     """
-    웹 브라우저에서 표시될 모터 제어 인터페이스 HTML 생성 함수
-    CSS 스타일링과 JavaScript 기능이 포함된 완전한 웹페이지 반환
+    웹 브라우저에서 표시될 간단한 모터 제어 인터페이스
     """
     return """<!DOCTYPE html>
 <html>
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>28BYJ-48 스테퍼 모터 제어</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <style>
-        /* 전체 페이지 스타일 설정 */
         body { 
             font-family: Arial, sans-serif; 
             text-align: center; 
             margin: 20px;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);  /* 그라데이션 배경 */
-            min-height: 100vh;  /* 최소 높이를 화면 전체로 설정 */
+            background: #f0f0f0;
         }
-        
-        /* 메인 컨테이너 스타일 */
         .container {
-            max-width: 600px;
-            margin: 0 auto;  /* 중앙 정렬 */
-            padding: 25px;
-            background: rgba(255,255,255,0.95);  /* 반투명 흰색 배경 */
-            border-radius: 15px;
-            box-shadow: 0 8px 32px rgba(0,0,0,0.1);  /* 그림자 효과 */
-            backdrop-filter: blur(10px);  /* 배경 흐림 효과 */
+            max-width: 500px;
+            margin: 0 auto;
+            padding: 20px;
+            background: white;
+            border-radius: 10px;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.1);
         }
-        
-        /* 제목 스타일 */
-        h1 {
-            color: #333;
-            margin-bottom: 20px;
-            text-shadow: 0 2px 4px rgba(0,0,0,0.1);  /* 텍스트 그림자 */
-        }
-        
-        /* 버튼 기본 스타일 */
         .btn {
             display: inline-block;
-            padding: 12px 20px;
-            margin: 6px;
-            font-size: 15px;
-            font-weight: bold;
+            padding: 10px 15px;
+            margin: 5px;
+            font-size: 14px;
             cursor: pointer;
-            text-align: center;
             text-decoration: none;
-            outline: none;
             color: #fff;
-            background: linear-gradient(45deg, #4CAF50, #45a049);  /* 그라데이션 배경 */
+            background: #4CAF50;
             border: none;
-            border-radius: 8px;
-            box-shadow: 0 4px 15px rgba(0,0,0,0.2);
-            transition: all 0.3s ease;  /* 부드러운 전환 효과 */
-            min-width: 140px;
+            border-radius: 5px;
+            min-width: 120px;
         }
-        
-        /* 버튼 호버 효과 */
-        .btn:hover {
-            transform: translateY(-3px);  /* 버튼이 위로 떠오르는 효과 */
-            box-shadow: 0 6px 20px rgba(0,0,0,0.3);
-        }
-        
-        /* 버튼 클릭 효과 */
-        .btn:active {
-            transform: translateY(-1px);
-        }
-        
-        /* 후진 버튼 스타일 */
-        .backward {
-            background: linear-gradient(45deg, #ff9800, #e68900);
-        }
-        
-        /* 정지 버튼 스타일 */
-        .stop {
-            background: linear-gradient(45deg, #f44336, #da190b);
-        }
-        
-        /* 특수 기능 버튼 스타일 */
-        .special {
-            background: linear-gradient(45deg, #9c27b0, #673ab7);
-        }
-        
-        /* 리셋 버튼 스타일 */
-        .reset {
-            background: linear-gradient(45deg, #607d8b, #455a64);
-        }
-        
-        /* 상태 표시 영역 스타일 */
-        .status {
-            margin: 20px 0;
-            padding: 15px;
-            background: rgba(227, 242, 253, 0.9);
-            border-radius: 10px;
+        .btn:hover { background: #45a049; }
+        .backward { background: #ff9800; }
+        .stop { background: #f44336; }
+        .special { background: #9c27b0; }
+        .status-msg {
+            background: #e3f2fd;
             color: #1565c0;
-            border-left: 4px solid #2196f3;  /* 왼쪽 강조 선 */
-        }
-        
-        /* 제어 그룹 스타일 */
-        .control-group {
-            margin: 20px 0;
-            padding: 15px;
-            background: rgba(248, 249, 250, 0.8);
-            border-radius: 10px;
-        }
-        
-        /* 제어 그룹 제목 스타일 */
-        .control-group h3 {
-            margin-top: 0;
-            color: #495057;
-        }
-        
-        /* 모터 정보 표시 영역 스타일 */
-        .motor-info {
-            background: rgba(255, 243, 224, 0.9);
-            padding: 15px;
-            border-radius: 10px;
-            margin-bottom: 20px;
-            border-left: 4px solid #ff9800;
+            padding: 8px;
+            border-radius: 5px;
+            margin: 10px 0;
+            min-height: 20px;
         }
     </style>
 </head>
 <body>
     <div class="container">
-        <!-- 페이지 제목 -->
         <h1>28BYJ-48 스테퍼 모터 제어</h1>
         
-        <!-- 모터 사양 정보 표시 -->
-        <div class="motor-info">
-            <strong>모터 사양:</strong> 28BYJ-48 + ULN2003<br>
-            <strong>기어비:</strong> 64:1 | <strong>한바퀴:</strong> 4096스텝
-        </div>
+        <div class="status-msg" id="statusMsg">준비 완료</div>
         
-        <!-- 실시간 상태 표시 영역 -->
-        <div class="status" id="statusArea">
-            <strong>시스템 상태:</strong> 로딩 중...
-        </div>
+        <h3>기본 제어</h3>
+        <button class='btn' onclick="motorControl('forward')">45도 전진</button>
+        <button class='btn backward' onclick="motorControl('backward')">45도 후진</button><br>
         
-        <!-- 정밀 각도 제어 버튼 그룹 -->
-        <div class="control-group">
-            <h3>정밀 각도 제어</h3>
-            <a href='/forward'><button class='btn'>45도 전진</button></a>
-            <a href='/backward'><button class='btn backward'>45도 후진</button></a><br>
-            <a href='/forward90'><button class='btn'>90도 전진</button></a>
-            <a href='/backward90'><button class='btn backward'>90도 후진</button></a><br>
-            <a href='/forward180'><button class='btn'>180도 전진</button></a>
-            <a href='/backward180'><button class='btn backward'>180도 후진</button></a>
-        </div>
+        <button class='btn' onclick="motorControl('forward90')">90도 전진</button>
+        <button class='btn backward' onclick="motorControl('backward90')">90도 후진</button><br>
         
-        <!-- 특수 동작 버튼 그룹 -->
-        <div class="control-group">
-            <h3>특수 동작</h3>
-            <a href='/full_rotation'><button class='btn special'>완전 회전 (360도)</button></a><br>
-            <a href='/stop'><button class='btn stop'>즉시 정지</button></a>
-        </div>
-        
-        <!-- 시스템 관리 버튼 그룹 -->
-        <div class="control-group">
-            <h3>시스템 관리</h3>
-            <a href='/status'><button class='btn'>상태 확인</button></a>
-            <a href='/reset'><button class='btn reset'>카운터 초기화</button></a>
-        </div>
+        <button class='btn' onclick="motorControl('forward180')">180도 전진</button>
+        <button class='btn backward' onclick="motorControl('backward180')">180도 후진</button><br>
     </div>
 
     <script>
-        // === JavaScript 함수 구간 ===
-        
-        /**
-         * 서버로부터 현재 모터 상태를 가져와서 화면에 표시하는 함수
-         * AJAX 통신을 통해 /status 엔드포인트에서 데이터 수신
-         */
-        function updateStatus() {
-            fetch('/status')  // 서버에 상태 정보 요청
-                .then(response => response.text())  // 응답을 텍스트로 변환
+        function motorControl(action) {
+            const statusMsg = document.getElementById('statusMsg');
+            statusMsg.innerHTML = '명령 전송 중...';
+            
+            fetch('/' + action)
+                .then(response => response.text())
                 .then(data => {
-                    // 받은 데이터를 상태 표시 영역에 업데이트
-                    document.getElementById('statusArea').innerHTML = 
-                        '<strong>시스템 상태:</strong><br>' + data;
+                    statusMsg.innerHTML = data;
+                    resetStatus();
                 })
                 .catch(error => {
-                    // 통신 오류 시 오류 메시지 표시
-                    document.getElementById('statusArea').innerHTML = 
-                        '<strong>연결 오류:</strong> ' + error.message;
+                    statusMsg.innerHTML = '연결 오류: ' + error.message;
+                    console.error('Motor control error:', error);
                 });
         }
         
-        // 페이지 로드 완료 시 최초 상태 업데이트 실행
-        window.onload = updateStatus;
-        
-        // 8초마다 자동으로 상태 정보 갱신 (setInterval 함수 사용)
-        setInterval(updateStatus, 8000);
-        
-        // 브라우저 콘솔에 시스템 준비 완료 메시지 출력
-        console.log('28BYJ-48 스테퍼 모터 제어 시스템 준비 완료');
+        // 5초 후 상태 메시지 초기화
+        function resetStatus() {
+            setTimeout(() => {
+                const statusMsg = document.getElementById('statusMsg');
+                if (statusMsg.innerHTML.includes('완료')) {
+                    statusMsg.innerHTML = '준비 완료';
+                }
+            }, 5000);
+        }
     </script>
 </body>
 </html>"""
